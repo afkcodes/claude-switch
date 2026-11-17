@@ -1,0 +1,113 @@
+# Claude Switch
+
+A small status bar app for macOS and Linux that switches Claude Code between your Claude accounts (work, personal, and any others) in one click.
+
+![Claude Switch in light and dark mode](docs/screenshot.png)
+
+- **One click to switch.** Click the menu bar icon and pick an account. The menu bar shows which one is active.
+- **Add accounts without logging out.** "Add account…" opens a terminal running `claude auth login`. When you finish, the new account is saved automatically.
+- **Tokens stay fresh.** Claude Code rotates its refresh tokens. Claude Switch copies the newest token back to the account it belongs to before every switch, and every 30 seconds while that account is active.
+- **Notices outside changes.** If you run `/login` inside Claude Code, the app sees the new account and offers to save it.
+- **Looks like part of macOS.** The popover follows the Wi-Fi and Bluetooth menus: system colors, your accent color, light and dark mode, native right-click menus and alerts, and no Dock icon. Right-click the menu bar icon for a plain menu. On Linux the whole switcher lives in the tray menu, with a small window for renaming and settings.
+
+Inspired by [mtxr/claude-switch](https://github.com/mtxr/claude-switch) (`csw`), a CLI that does more, including fully separate config directories and Claude Desktop support.
+
+## How it works
+
+Claude Code keeps its login in two places. A switch replaces both and leaves everything else alone:
+
+| What | macOS | Linux |
+|---|---|---|
+| OAuth login | Keychain item `Claude Code-credentials` | `~/.claude/.credentials.json` |
+| Account details | `oauthAccount` in `~/.claude.json` | same |
+
+Settings, history, projects, MCP servers and plugins are **shared** by every account. Only the identity changes.
+
+Claude Switch keeps its own data here:
+
+| What | macOS | Linux |
+|---|---|---|
+| Account list (names, emails) | `~/Library/Application Support/claude-switch/profiles.json` | `~/.config/claude-switch/profiles.json` |
+| Saved logins | Keychain, service `Claude Switch`, one item per account | `~/.config/claude-switch/credentials/<id>.json`, mode `0600` |
+
+On macOS every Keychain access goes through `/usr/bin/security`, the same tool Claude Code uses, so no "allow access" prompts appear. Secrets are passed to it over stdin as hex, never as command-line arguments. On Linux, saved logins get the same file protection Claude Code gives its own credentials.
+
+The app makes **no network requests**. It never revokes tokens: when you add an account, the current login is saved first and then only removed from Claude Code's local storage.
+
+## Install
+
+### Build from source
+
+You need [Rust](https://rustup.rs) and Node.js 18+.
+
+```bash
+npm install
+npm run build
+```
+
+The bundles are written to `src-tauri/target/release/bundle/`:
+
+- macOS: `macos/Claude Switch.app` and `dmg/Claude Switch_0.1.0_aarch64.dmg`
+- Linux: `deb/`, `rpm/` and `appimage/`
+
+On Linux, install the build dependencies first (Debian/Ubuntu):
+
+```bash
+sudo apt install libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev build-essential
+```
+
+On GNOME you also need the [AppIndicator extension](https://extensions.gnome.org/extension/615/appindicator-support/) (preinstalled on Ubuntu) for tray icons to show up.
+
+### macOS: first launch
+
+The app is not signed with an Apple Developer ID. The first time you open it, right-click **Claude Switch.app** in Finder and choose **Open**. Alternatively, run:
+
+```bash
+xattr -dr com.apple.quarantine "/Applications/Claude Switch.app"
+```
+
+### CI
+
+`.github/workflows/build.yml` builds a universal macOS `.dmg` and Linux `.deb`, `.rpm` and `.AppImage` on every push. Pushing a `v*` tag attaches them to a draft release.
+
+## Use
+
+1. Launch the app. If Claude Code is already signed in, that account appears with a **Save** button. Click it, type a name such as "Work", and press Return.
+2. Click **Add account…**. A terminal opens with `claude auth login`. Sign in with your other account in the browser. The app saves it and asks you to name it.
+3. Click any account to switch. Shortcuts: `⌘1`–`⌘9` (`Ctrl+1`–`Ctrl+9` on Linux).
+4. Right-click an account to rename it, remove it, or **sign in again** if its saved login has expired.
+
+**After switching, restart any Claude Code sessions you have open.** A running session can keep using the account it started with.
+
+**Settings…** has **Launch at Login** and **Show Name in Menu Bar** (Panel on Linux).
+
+## Limitations
+
+- It manages the default Claude Code install (`~/.claude`). `CLAUDE_CONFIG_DIR` setups are not handled.
+- It switches Claude Code only, not the Claude desktop app.
+- It is built for Claude subscription logins (Pro, Max, Team, Enterprise). Console API-key logins are untested.
+- Saved logins that sit unused eventually expire, like any refresh token. When one gets close, the app shows the time left. Using the account in Claude Code for a moment renews it. If it has already expired, use **Sign in again**.
+
+## Development
+
+```bash
+npm run dev                          # run with hot reload of ui/
+cd src-tauri && cargo test           # unit tests + end-to-end switching test
+npm run icons                        # re-render the icons with Core Graphics (macOS)
+```
+
+The end-to-end test runs a full cycle (save, add, switch, token refresh, cancel, rename, remove) in a temporary home directory. It uses Keychain items with a per-run prefix and deletes them afterwards, so your real login is never touched.
+
+Layout:
+
+```
+ui/                  popover UI (plain HTML/CSS/JS, no build step)
+src-tauri/src/
+  main.rs            commands, popover placement, file watcher
+  switcher.rs        switching logic and token sync
+  live.rs            Claude Code's live login and ~/.claude.json
+  store.rs           saved accounts and their logins
+  keychain.rs        macOS Keychain via /usr/bin/security
+  tray.rs            status bar icon and menu
+  terminal.rs        opens a terminal for `claude auth login`
+```

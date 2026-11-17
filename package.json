@@ -1,0 +1,16 @@
+{
+  "name": "claude-switch",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Status bar app to switch between Claude Code accounts on macOS and Linux",
+  "license": "MIT",
+  "scripts": {
+    "tauri": "tauri",
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "icons": "swift scripts/make-icons.swift && tauri icon src-tauri/icons/app-icon.png -o src-tauri/icons"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.12.5"
+  }
+}
