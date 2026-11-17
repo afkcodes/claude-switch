@@ -1,6 +1,10 @@
+<p align="center"><img src="src-tauri/icons/128x128@2x.png" width="128" height="128" alt="Claude Switch icon"></p>
+
 # Claude Switch
 
 A small status bar app for macOS and Linux that switches Claude Code between your Claude accounts (work, personal, and any others) in one click.
+
+Requires [Claude Code](https://docs.claude.com/en/docs/claude-code) signed in with a Claude subscription.
 
 ![Claude Switch in light and dark mode](docs/screenshot.png)
 
@@ -12,7 +16,23 @@ A small status bar app for macOS and Linux that switches Claude Code between you
 - **Notices outside changes.** If you run `/login` inside Claude Code, the app sees the new account and offers to save it.
 - **Looks like part of macOS.** The popover follows the Wi-Fi and Bluetooth menus: system colors, your accent color, light and dark mode, native right-click menus and alerts, and no Dock icon. Right-click the menu bar icon for a plain menu. On Linux the whole switcher lives in the tray menu, with a small window for renaming and settings.
 
-Inspired by [mtxr/claude-switch](https://github.com/mtxr/claude-switch) (`csw`), a CLI that also switches the Claude desktop app and can keep fully separate settings per account. Don't run both: they manage the same login.
+## Compared with csw
+
+Inspired by [mtxr/claude-switch](https://github.com/mtxr/claude-switch) (`csw`), a command-line tool for the same job.
+
+| | Claude Switch | csw |
+|---|---|---|
+| Switch accounts | Menu bar, one click | `csw use <name>` |
+| Active account always visible | Yes, in the menu bar | `csw whoami` |
+| Add an account | Guided: signs in and saves automatically | `new`, `login`, `save` |
+| Saved tokens kept fresh | Background sync every 30s | When a command runs |
+| Expiry warnings | Yes | No |
+| Two accounts at once | Per terminal window | Per terminal |
+| Account by folder | `.claude-account` + zsh/bash hook | `.csw` + zsh/bash/fish hook |
+| Settings and history | Shared by all accounts | Separate per account |
+| Claude desktop app | No | Yes (macOS) |
+
+Use one or the other, not both: they manage the same Claude Code login.
 
 ## How it works
 
@@ -101,7 +121,8 @@ xattr -dr com.apple.quarantine "/Applications/Claude Switch.app"
 - Folder Accounts supports zsh and bash, not fish.
 - It switches Claude Code only, not the Claude desktop app.
 - It is built for Claude subscription logins (Pro, Max, Team, Enterprise). Console API-key logins are untested.
-- Saved logins that sit unused eventually expire, like any refresh token. When one gets close, the app shows the time left. Using the account in Claude Code for a moment renews it. If it has already expired, use **Sign in again**.
+- Saved logins that sit unused eventually expire, like any refresh token. When one gets close, the app shows the time left. Using the account in Claude Code for a moment renews it. If it has already expired, use **Sign In Again…**.
+- Developed and tested on macOS. The Linux build has not been run yet.
 
 ## Development
 
@@ -111,7 +132,7 @@ cd src-tauri && cargo test           # unit tests + end-to-end test (switching, 
 npm run icons                        # re-render the icons with Core Graphics (macOS)
 ```
 
-The end-to-end test runs a full cycle (save, add, switch, token refresh, cancel, rename, remove) in a temporary home directory. It uses Keychain items with a per-run prefix and deletes them afterwards, so your real login is never touched.
+The end-to-end test runs in a temporary home directory. It covers the full switching cycle (save, add, switch, token refresh, cancel, rename, remove), per-account session directories, folder markers, installing and removing the shell hook, and the hook itself in zsh and bash. Keychain items get a per-run prefix and are deleted afterwards, so your real login is never touched.
 
 Layout:
 
@@ -122,7 +143,11 @@ src-tauri/src/
   switcher.rs        switching logic and token sync
   live.rs            Claude Code's live login and ~/.claude.json
   store.rs           saved accounts and their logins
+  sessions.rs        per-account config dirs and .claude-account folder markers
+  shell.rs           zsh/bash hook for folder accounts
   keychain.rs        macOS Keychain via /usr/bin/security
   tray.rs            status bar icon and menu
-  terminal.rs        opens a terminal for `claude auth login`
+  terminal.rs        terminal windows: sign-in, and one account per window
+scripts/
+  make-icons.swift   renders the app and tray icons
 ```
