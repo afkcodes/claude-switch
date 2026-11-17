@@ -66,10 +66,6 @@ The app is not signed with an Apple Developer ID. The first time you open it, ri
 xattr -dr com.apple.quarantine "/Applications/Claude Switch.app"
 ```
 
-### CI
-
-`.github/workflows/build.yml` builds a universal macOS `.dmg` and Linux `.deb`, `.rpm` and `.AppImage` on every push. Pushing a `v*` tag attaches them to a draft release.
-
 ## Use
 
 1. Launch the app. If Claude Code is already signed in, that account appears with a **Save** button. Click it, type a name such as "Work", and press Return.
