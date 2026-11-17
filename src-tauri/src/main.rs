@@ -4,6 +4,8 @@
 mod keychain;
 mod live;
 mod paths;
+mod sessions;
+mod shell;
 mod store;
 mod switcher;
 mod terminal;
@@ -16,7 +18,7 @@ mod e2e_tests;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use switcher::{Core, TrayModel, UiState};
-use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, RunEvent, State, WebviewWindow, WindowEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 
@@ -145,9 +147,21 @@ async fn set_show_label(app: AppHandle, st: State<'_, AppState>, enabled: bool) 
 #[tauri::command]
 async fn account_menu(window: WebviewWindow, st: State<'_, AppState>, id: String) -> Result<(), String> {
     let Some(label) = lock(&st.core).label_of(&id) else { return Ok(()) };
+    let folders = lock(&st.core).folders_of(&id);
     let build = || -> tauri::Result<Menu<tauri::Wry>> {
         let none = None::<&str>;
         let menu = Menu::new(&window)?;
+        menu.append(&MenuItem::with_id(&window, format!("ctx-terminal:{id}"), "Open Terminal with This Account", true, none)?)?;
+        menu.append(&MenuItem::with_id(&window, format!("ctx-folder:{id}"), "Use in Folder…", true, none)?)?;
+        if !folders.is_empty() {
+            let sub = Submenu::new(&window, format!("Folders ({})", folders.len()), true)?;
+            for f in &folders {
+                let text = format!("Stop Using in {}", sessions::display_path(f));
+                sub.append(&MenuItem::with_id(&window, format!("ctx-unbind:{id}:{f}"), text, true, none)?)?;
+            }
+            menu.append(&sub)?;
+        }
+        menu.append(&PredefinedMenuItem::separator(&window)?)?;
         menu.append(&MenuItem::with_id(&window, format!("ctx-rename:{id}"), "Rename…", true, none)?)?;
         menu.append(&MenuItem::with_id(&window, format!("ctx-relogin:{id}"), "Sign In Again…", true, none)?)?;
         menu.append(&PredefinedMenuItem::separator(&window)?)?;
@@ -156,6 +170,12 @@ async fn account_menu(window: WebviewWindow, st: State<'_, AppState>, id: String
     };
     let menu = build().map_err(|e| e.to_string())?;
     window.popup_menu(&menu).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn set_shell_integration(app: AppHandle, enabled: bool) -> Result<UiState, String> {
+    if enabled { shell::install()? } else { shell::uninstall()? }
+    Ok(snapshot(&app))
 }
 
 #[tauri::command]
@@ -207,6 +227,15 @@ pub fn on_menu(app: &AppHandle, id: &str) {
                         start_login(&app, email).map(|_| None)
                     }
                     "ctx-remove" => confirm_remove(&app, arg).map(|_| None),
+                    "ctx-terminal" => {
+                        let session = lock(&st.core).open_session(arg);
+                        session.and_then(|(p, dir, needs_login)| terminal::open_account(&p, &dir, needs_login, None)).map(|_| None)
+                    }
+                    "ctx-folder" => use_in_folder(&app, arg),
+                    "ctx-unbind" => match arg.split_once(':') {
+                        Some((acct, folder)) => lock(&st.core).unbind_folder(acct, folder).map(|_| None),
+                        None => Ok(None),
+                    },
                     _ => Ok(None),
                 };
                 // A click flips the check mark natively; always redraw.
@@ -223,6 +252,52 @@ pub fn on_menu(app: &AppHandle, id: &str) {
             });
         }
     }
+}
+
+/// Picks a folder, marks it for the account, offers the shell hook if it is
+/// not installed, and signs the account's own dir in once if needed.
+fn use_in_folder(app: &AppHandle, id: &str) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+    let st = app.state::<AppState>();
+    let Some(label) = lock(&st.core).label_of(id) else { return Ok(None) };
+    let picked = app
+        .dialog()
+        .file()
+        .set_title(format!("Choose a folder for “{label}”"))
+        .set_directory(paths::home())
+        .blocking_pick_folder()
+        .and_then(|p| p.into_path().ok());
+    let Some(folder) = picked else {
+        show_popover(app);
+        return Ok(None);
+    };
+    let (profile, dir, needs_login) = lock(&st.core).bind_folder(id, &folder)?;
+
+    if !shell::is_installed() {
+        let turn_on = app
+            .dialog()
+            .message(format!(
+                "To switch accounts when you cd into a folder, Claude Switch adds one line to {}. You can remove it in Settings.",
+                shell::rc_display()
+            ))
+            .title("Turn on folder accounts?")
+            .kind(MessageDialogKind::Info)
+            .buttons(MessageDialogButtons::OkCancelCustom("Turn On".into(), "Not Now".into()))
+            .blocking_show();
+        if turn_on {
+            shell::install()?;
+        }
+    }
+    if needs_login {
+        terminal::open_account(&profile, &dir, true, Some(&folder))?;
+    }
+    show_popover(app);
+    let where_ = sessions::display_path(&folder.to_string_lossy());
+    Ok(Some(if shell::is_installed() {
+        format!("Claude Code in {where_} now uses {label}. Open a new terminal tab to pick it up.")
+    } else {
+        format!("{where_} is marked for {label}. Turn on Folder Accounts in Settings to use it.")
+    }))
 }
 
 /// Asks with a native alert, then removes the account.
@@ -389,6 +464,7 @@ fn main() {
             clear_highlight,
             set_launch_at_login,
             set_show_label,
+            set_shell_integration,
             account_menu,
             hide_window,
             quit_app,
@@ -402,6 +478,11 @@ fn main() {
                 let st = app.state::<AppState>();
                 let _ = lock(&st.core).sync_active(false);
             }
+            {
+                let st = app.state::<AppState>();
+                lock(&st.core).refresh_sessions();
+            }
+            shell::refresh();
             tray::create(app.handle())?;
             spawn_watcher(app.handle().clone());
 

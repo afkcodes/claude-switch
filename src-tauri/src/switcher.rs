@@ -10,11 +10,13 @@
 //! account is active, a background sync keeps its saved copy current too.
 
 use crate::live;
+use crate::sessions;
 use crate::store::{Profile, Settings, Store};
 use crate::util::{self, Res};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 pub struct PendingLogin {
     pub previous: Option<String>,
@@ -46,6 +48,7 @@ pub struct ProfileView {
     pub active: bool,
     pub expires_in_days: Option<i64>,
     pub expired: bool,
+    pub folders: usize,
 }
 
 #[derive(Serialize, Clone)]
@@ -71,6 +74,7 @@ pub struct UiState {
     pub platform: &'static str,
     pub version: &'static str,
     pub claude_found: bool,
+    pub shell_integration: bool,
     pub error: Option<String>,
 }
 
@@ -227,6 +231,7 @@ impl Core {
                     active,
                     expires_in_days,
                     expired,
+                    folders: live_folders(p).len(),
                 }
             })
             .collect();
@@ -253,6 +258,7 @@ impl Core {
             platform: if cfg!(target_os = "macos") { "macos" } else { "linux" },
             version: env!("CARGO_PKG_VERSION"),
             claude_found: crate::terminal::find_claude().is_some(),
+            shell_integration: crate::shell::is_installed(),
             error,
         }
     }
@@ -324,6 +330,7 @@ impl Core {
                 refresh_expires_at: meta.refresh_expires_at,
                 created_at: now,
                 last_used_at: Some(now),
+                folders: Vec::new(),
             });
         }
         self.ignored.remove(id);
@@ -500,10 +507,11 @@ impl Core {
     }
 
     pub fn remove(&mut self, id: &str) -> Res<()> {
-        if self.store.get(id).is_none() {
+        let Some(profile) = self.store.get(id).cloned() else {
             return Ok(());
-        }
+        };
         self.store.secret_delete(id)?;
+        sessions::remove(&profile);
         self.store.data.profiles.retain(|p| p.id != id);
         if Self::live_identity().ok().flatten().map(|(a, _)| a).as_deref() == Some(id) {
             self.ignored.insert(id.to_string());
@@ -526,6 +534,73 @@ impl Core {
     pub fn label_of(&self, id: &str) -> Option<String> {
         self.store.get(id).map(|p| p.label.clone())
     }
+
+    /// Prepares the account's own Claude Code dir. Returns the account, the
+    /// dir and whether it still needs its one-time sign-in.
+    pub fn open_session(&mut self, id: &str) -> Res<(Profile, PathBuf, bool)> {
+        let p = self.store.get(id).cloned().ok_or("That account is no longer saved")?;
+        let dir = sessions::prepare(&p)?;
+        let needs_login = !sessions::has_login(&dir);
+        Ok((p, dir, needs_login))
+    }
+
+    /// Marks a folder so Claude Code uses this account there.
+    pub fn bind_folder(&mut self, id: &str, folder: &Path) -> Res<(Profile, PathBuf, bool)> {
+        let folder = folder
+            .canonicalize()
+            .map_err(|e| format!("Could not open {}: {e}", folder.display()))?;
+        let key = folder.to_string_lossy().to_string();
+        let p = self.store.get(id).cloned().ok_or("That account is no longer saved")?;
+        sessions::bind(&p, &folder)?;
+        for other in &mut self.store.data.profiles {
+            other.folders.retain(|f| f != &key);
+        }
+        if let Some(p) = self.store.get_mut(id) {
+            p.folders.push(key);
+        }
+        self.store.save()?;
+        self.open_session(id)
+    }
+
+    pub fn unbind_folder(&mut self, id: &str, folder: &str) -> Res<()> {
+        sessions::unbind(Path::new(folder), id)?;
+        if let Some(p) = self.store.get_mut(id) {
+            p.folders.retain(|f| f != folder);
+        }
+        self.store.save()
+    }
+
+    /// Folders whose marker still names this account.
+    pub fn folders_of(&self, id: &str) -> Vec<String> {
+        self.store.get(id).map(live_folders).unwrap_or_default()
+    }
+
+    /// Refreshes existing session dirs (new ~/.claude entries, current config)
+    /// and forgets folders whose marker was deleted or changed.
+    pub fn refresh_sessions(&mut self) {
+        let mut changed = false;
+        for p in &mut self.store.data.profiles {
+            let live = live_folders(p);
+            if live.len() != p.folders.len() {
+                p.folders = live;
+                changed = true;
+            }
+            if sessions::dir(&p.id).is_dir() {
+                let _ = sessions::prepare(p);
+            }
+        }
+        if changed {
+            let _ = self.store.save();
+        }
+    }
+}
+
+fn live_folders(p: &Profile) -> Vec<String> {
+    p.folders
+        .iter()
+        .filter(|f| sessions::bound_id(Path::new(f)).as_deref() == Some(p.id.as_str()))
+        .cloned()
+        .collect()
 }
 
 #[cfg(test)]

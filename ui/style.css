@@ -303,6 +303,12 @@ svg {
 .tg {
   height: 30px;
 }
+.tg2 {
+  height: auto;
+  min-height: 38px;
+  padding-top: 3px;
+  padding-bottom: 3px;
+}
 
 /* macOS-style spoked activity indicator. */
 .spin {

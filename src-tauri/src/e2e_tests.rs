@@ -4,9 +4,11 @@
 
 use crate::live;
 use crate::switcher::Core;
+use crate::{sessions, shell};
 use serde_json::{json, Value};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 struct Sandbox {
     home: PathBuf,
@@ -18,6 +20,14 @@ impl Drop for Sandbox {
         #[cfg(target_os = "macos")]
         for name in ["Claude Code-credentials", "Claude Switch"] {
             let _ = crate::keychain::delete(&format!("{}{name}", self.prefix), None);
+        }
+        // Per-account session logins (their service names are hashed paths).
+        #[cfg(target_os = "macos")]
+        if let Ok(entries) = fs::read_dir(self.home.join(".claude-switch/sessions")) {
+            for e in entries.flatten() {
+                let service = crate::keychain::svc(&sessions::keychain_service(&e.path()));
+                let _ = crate::keychain::delete(&service, None);
+            }
         }
         let _ = fs::remove_dir_all(&self.home);
     }
@@ -155,4 +165,112 @@ fn full_switch_cycle() {
     let reloaded = Core::new();
     assert_eq!(reloaded.store.data.profiles.len(), 2);
     assert_eq!(reloaded.store.get(&id_a).unwrap().label, "Work");
+
+    sessions_and_folders(&home, &id_a);
+}
+
+fn is_link_to(link: &Path, target: &Path) -> bool {
+    fs::read_link(link).map(|t| t == target).unwrap_or(false)
+}
+
+fn read_json(path: &Path) -> Value {
+    serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+}
+
+/// "Open Terminal with This Account" and "Use in Folder" plumbing.
+fn sessions_and_folders(home: &Path, id_a: &str) {
+    let main = home.join(".claude");
+    fs::create_dir_all(main.join("skills")).unwrap();
+    fs::write(main.join("settings.json"), "{\"theme\":\"dark\"}").unwrap();
+    fs::write(main.join(".credentials.json"), "main-login").unwrap();
+    let mut core = Core::new();
+
+    // The account's own dir mirrors ~/.claude but keeps login and config private.
+    let (_, dir, needs_login) = core.open_session(id_a).unwrap();
+    assert!(needs_login, "a new session dir signs in once");
+    assert_eq!(dir, home.join(".claude-switch/sessions").join(id_a));
+    assert!(is_link_to(&dir.join("settings.json"), &main.join("settings.json")));
+    assert!(is_link_to(&dir.join("skills"), &main.join("skills")));
+    assert!(!dir.join(".credentials.json").exists(), "the main login is never shared");
+    let cfg = read_json(&dir.join(".claude.json"));
+    assert_eq!(cfg["numStartups"], 3, "main config is mirrored");
+    assert!(cfg.get("oauthAccount").is_none(), "no identity before its own sign-in");
+
+    // After its own sign-in, the dir carries the account's identity.
+    #[cfg(target_os = "macos")]
+    crate::keychain::write(
+        &crate::keychain::svc(&sessions::keychain_service(&dir)),
+        &crate::util::username(),
+        &creds("sess", 7000),
+    )
+    .unwrap();
+    #[cfg(not(target_os = "macos"))]
+    fs::write(dir.join(".credentials.json"), creds("sess", 7000)).unwrap();
+    // A project trusted only inside the session survives a refresh.
+    let mut own = read_json(&dir.join(".claude.json"));
+    own["projects"]["/only-in-session"] = json!({"hasTrustDialogAccepted": true});
+    fs::write(dir.join(".claude.json"), own.to_string()).unwrap();
+    let (_, _, needs_login) = core.open_session(id_a).unwrap();
+    assert!(!needs_login);
+    let cfg = read_json(&dir.join(".claude.json"));
+    assert_eq!(cfg["oauthAccount"]["emailAddress"], "a@work.com");
+    assert_eq!(cfg["projects"]["/only-in-session"]["hasTrustDialogAccepted"], true);
+    assert!(cfg["projects"]["/x"].is_object(), "main projects are kept too");
+
+    // Mark a folder.
+    let project = home.join("code/api");
+    fs::create_dir_all(project.join("src")).unwrap();
+    let project = project.canonicalize().unwrap();
+    core.bind_folder(id_a, &project).unwrap();
+    assert_eq!(sessions::bound_id(&project).as_deref(), Some(id_a));
+    assert_eq!(core.folders_of(id_a), vec![project.to_string_lossy().to_string()]);
+    assert_eq!(core.ui_state().profiles.iter().find(|p| p.id == id_a).unwrap().folders, 1);
+
+    // Shell integration: install keeps the user's rc content, and the hook
+    // picks the account below the marked folder in zsh and bash.
+    fs::write(home.join(".zshrc"), "export FOO=1\n").unwrap();
+    fs::write(home.join(".bashrc"), "alias ll='ls -l'\n").unwrap();
+    shell::install().unwrap();
+    assert!(shell::is_installed());
+    assert!(fs::read_to_string(home.join(".zshrc")).unwrap().starts_with("export FOO=1\n"));
+    let script = format!(
+        ". '{hook}'; cd '{sub}'; _claude_switch_hook; printf '%s\\n' \"${{CLAUDE_CONFIG_DIR-}}\"; \
+         cd /; _claude_switch_hook; printf '[%s]\\n' \"${{CLAUDE_CONFIG_DIR-}}\"; \
+         export CLAUDE_CONFIG_DIR=/mine; cd '{sub}'; _claude_switch_hook; printf '%s\\n' \"$CLAUDE_CONFIG_DIR\"",
+        hook = shell::hook_file().display(),
+        sub = project.join("src").display()
+    );
+    for sh in ["zsh", "bash"] {
+        if crate::util::find_in_path(sh).is_none() {
+            continue;
+        }
+        let out = Command::new(sh)
+            .env("HOME", home)
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines, vec![dir.to_str().unwrap(), "[]", "/mine"], "{sh}: {text}{}", String::from_utf8_lossy(&out.stderr));
+    }
+    shell::uninstall().unwrap();
+    assert!(!shell::is_installed());
+    assert_eq!(fs::read_to_string(home.join(".zshrc")).unwrap(), "export FOO=1\n");
+    assert_eq!(fs::read_to_string(home.join(".bashrc")).unwrap(), "alias ll='ls -l'\n");
+    assert!(!shell::hook_file().exists());
+
+    // Unmark, mark again, then removing the account cleans up everything it
+    // created, and nothing in the real ~/.claude.
+    core.unbind_folder(id_a, &project.to_string_lossy()).unwrap();
+    assert!(!project.join(sessions::MARKER).exists());
+    core.bind_folder(id_a, &project).unwrap();
+    core.remove(id_a).unwrap();
+    assert!(!project.join(sessions::MARKER).exists());
+    assert!(!dir.exists());
+    #[cfg(target_os = "macos")]
+    assert!(!crate::keychain::exists(&crate::keychain::svc(&sessions::keychain_service(&dir))));
+    assert_eq!(fs::read_to_string(main.join("settings.json")).unwrap(), "{\"theme\":\"dark\"}");
+    assert!(main.join("skills").is_dir());
+    assert_eq!(fs::read_to_string(main.join(".credentials.json")).unwrap(), "main-login");
 }

@@ -37,6 +37,9 @@ pub struct Profile {
     pub created_at: i64,
     #[serde(default)]
     pub last_used_at: Option<i64>,
+    /// Folders marked with `.claude-account` for this account.
+    #[serde(default)]
+    pub folders: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

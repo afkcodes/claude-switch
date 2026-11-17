@@ -33,6 +33,12 @@ pub fn credentials_file() -> PathBuf {
     claude_dir().join(".credentials.json")
 }
 
+/// Per-account Claude Code config dirs and the shell hook. Kept in the home
+/// directory (no spaces in the path) because shells reference it.
+pub fn switch_home() -> PathBuf {
+    home().join(".claude-switch")
+}
+
 /// Where Claude Switch keeps its own data.
 /// macOS: ~/Library/Application Support/claude-switch, Linux: ~/.config/claude-switch
 pub fn app_dir() -> PathBuf {

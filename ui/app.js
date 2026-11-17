@@ -136,7 +136,8 @@ function statusLine(p) {
     const when = p.expiresInDays <= 0 ? "today" : p.expiresInDays === 1 ? "tomorrow" : `in ${p.expiresInDays} days`;
     return `<span class="warn">Sign-in expires ${when}</span> · ${esc(p.email)}`;
   }
-  return esc([p.email, p.plan].filter(Boolean).join(" · "));
+  const folders = p.folders ? `${p.folders} folder${p.folders === 1 ? "" : "s"}` : "";
+  return esc([p.email, p.plan, folders].filter(Boolean).join(" · "));
 }
 
 function accountRow(p) {
@@ -190,9 +191,11 @@ function settingsView() {
       <input type="checkbox" class="switch" data-act="toggle-autostart" ${S.launchAtLogin ? "checked" : ""} /></label>
     <label class="item tg">Show Name in ${isMac ? "Menu Bar" : "Panel"}
       <input type="checkbox" class="switch" data-act="toggle-label" ${S.settings.showLabelInTray ? "checked" : ""} /></label>
+    <label class="item tg tg2"><span class="txt"><span class="t1">Folder Accounts</span><span class="t2">Marked folders use their own account</span></span>
+      <input type="checkbox" class="switch" data-act="toggle-shell" ${S.shellIntegration ? "checked" : ""} /></label>
     <div class="sep"></div>
     <div class="about">
-      <p>Right-click an account to rename it, sign in again or remove it. ${MOD}1–${MOD}9 switch accounts.</p>
+      <p>Right-click an account to open a terminal with it, use it in a folder, rename it or remove it. Folder accounts work in zsh and bash. ${MOD}1–${MOD}9 switch accounts.</p>
       <p>Switching changes only the account Claude Code uses. Settings, history and projects are shared. Saved sign-ins are kept in ${where}.</p>
       <p>Claude Switch ${esc(S.version)}</p>
     </div>`;
@@ -298,6 +301,7 @@ document.addEventListener("change", (e) => {
   const act = e.target.dataset?.act;
   if (act === "toggle-autostart") call("set_launch_at_login", { enabled: e.target.checked });
   if (act === "toggle-label") call("set_show_label", { enabled: e.target.checked });
+  if (act === "toggle-shell") call("set_shell_integration", { enabled: e.target.checked });
 });
 
 document.addEventListener("input", (e) => {

@@ -48,6 +48,16 @@ pub fn read(service: &str, account: Option<&str>) -> Res<Option<String>> {
     }
 }
 
+pub fn exists(service: &str) -> bool {
+    Command::new(SECURITY)
+        .args(["find-generic-password", "-s", service])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
 /// Returns the account name of the first item with this service, if any.
 pub fn account_of(service: &str) -> Option<String> {
     let out = Command::new(SECURITY)
