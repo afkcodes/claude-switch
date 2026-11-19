@@ -2,6 +2,7 @@
 
 #[cfg(target_os = "macos")]
 mod keychain;
+mod focus;
 mod live;
 mod paths;
 mod sessions;
@@ -36,6 +37,10 @@ pub struct AppState {
     pub core: Mutex<Core>,
     pub popover: Mutex<Popover>,
     pub tray_model: Mutex<Option<TrayModel>>,
+    /// What the focused terminal tab uses (None: no terminal in front).
+    pub focus: Mutex<Option<focus::Focus>>,
+    /// The user declined Automation access to their terminal.
+    pub focus_not_allowed: Mutex<bool>,
 }
 
 pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -62,6 +67,11 @@ fn snapshot(app: &AppHandle) -> UiState {
     let st = app.state::<AppState>();
     let mut s = lock(&st.core).ui_state();
     s.launch_at_login = app.autolaunch().is_enabled().unwrap_or(false);
+    s.terminal_account = match &*lock(&st.focus) {
+        Some(focus::Focus::Account(id)) if s.active_id.as_deref() != Some(id.as_str()) => Some(id.clone()),
+        _ => None,
+    };
+    s.terminal_not_allowed = *lock(&st.focus_not_allowed);
     s
 }
 
@@ -111,8 +121,11 @@ async fn add_account(app: AppHandle, email: Option<String>) -> Result<UiState, S
 
 #[tauri::command]
 async fn reopen_terminal(app: AppHandle, st: State<'_, AppState>) -> Result<UiState, String> {
-    let email = lock(&st.core).pending_login.as_ref().and_then(|p| p.email.clone());
-    let r = terminal::open_login(email.as_deref());
+    let (email, prefs) = {
+        let core = lock(&st.core);
+        (core.pending_login.as_ref().and_then(|p| p.email.clone()), core.terminal_prefs())
+    };
+    let r = terminal::open_login(email.as_deref(), &prefs);
     finish(&app, r)
 }
 
@@ -147,11 +160,25 @@ async fn set_show_label(app: AppHandle, st: State<'_, AppState>, enabled: bool) 
 #[tauri::command]
 async fn account_menu(window: WebviewWindow, st: State<'_, AppState>, id: String) -> Result<(), String> {
     let Some(label) = lock(&st.core).label_of(&id) else { return Ok(()) };
-    let folders = lock(&st.core).folders_of(&id);
+    let (folders, start) = {
+        let core = lock(&st.core);
+        (core.folders_of(&id), core.start_folder_display())
+    };
     let build = || -> tauri::Result<Menu<tauri::Wry>> {
         let none = None::<&str>;
         let menu = Menu::new(&window)?;
-        menu.append(&MenuItem::with_id(&window, format!("ctx-terminal:{id}"), "Open Terminal with This Account", true, none)?)?;
+        if folders.is_empty() {
+            menu.append(&MenuItem::with_id(&window, format!("ctx-terminal:{id}"), "Open Terminal with This Account", true, none)?)?;
+        } else {
+            let sub = Submenu::new(&window, "Open Terminal with This Account", true)?;
+            sub.append(&MenuItem::with_id(&window, format!("ctx-terminal:{id}"), format!("In {start}"), true, none)?)?;
+            sub.append(&PredefinedMenuItem::separator(&window)?)?;
+            for f in &folders {
+                let text = format!("In {}", sessions::display_path(f));
+                sub.append(&MenuItem::with_id(&window, format!("ctx-terminal:{id}:{f}"), text, true, none)?)?;
+            }
+            menu.append(&sub)?;
+        }
         menu.append(&MenuItem::with_id(&window, format!("ctx-folder:{id}"), "Use in Folder…", true, none)?)?;
         if !folders.is_empty() {
             let sub = Submenu::new(&window, format!("Folders ({})", folders.len()), true)?;
@@ -179,6 +206,54 @@ async fn set_shell_integration(app: AppHandle, enabled: bool) -> Result<UiState,
 }
 
 #[tauri::command]
+async fn set_follow_terminal(app: AppHandle, st: State<'_, AppState>, enabled: bool) -> Result<UiState, String> {
+    lock(&st.core).set_follow_terminal(enabled)?;
+    if !enabled {
+        *lock(&st.focus) = None;
+    }
+    tray::refresh(&app);
+    Ok(snapshot(&app))
+}
+
+/// Opens System Settings at Privacy & Security → Automation.
+#[tauri::command]
+fn open_automation_settings() {
+    let _ = std::process::Command::new("/usr/bin/open")
+        .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Automation")
+        .status();
+}
+
+#[tauri::command]
+async fn set_terminal(app: AppHandle, st: State<'_, AppState>, terminal: Option<String>) -> Result<UiState, String> {
+    lock(&st.core).set_terminal(terminal)?;
+    Ok(snapshot(&app))
+}
+
+/// Picks the folder account terminals start in (`reset` goes back to Home).
+#[tauri::command]
+async fn choose_start_folder(app: AppHandle, st: State<'_, AppState>, reset: bool) -> Result<UiState, String> {
+    use tauri_plugin_dialog::DialogExt;
+    if reset {
+        lock(&st.core).set_start_folder(None)?;
+        return Ok(snapshot(&app));
+    }
+    let current = lock(&st.core).terminal_prefs().start_dir();
+    let picked = app
+        .dialog()
+        .file()
+        .set_title("Choose where new terminals start")
+        .set_directory(current)
+        .blocking_pick_folder()
+        .and_then(|p| p.into_path().ok());
+    let result = match picked {
+        Some(folder) => lock(&st.core).set_start_folder(Some(&folder)),
+        None => Ok(()),
+    };
+    show_popover(&app);
+    result.map(|_| snapshot(&app))
+}
+
+#[tauri::command]
 fn hide_window(app: AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.hide();
@@ -194,9 +269,10 @@ fn quit_app(app: AppHandle) {
 
 fn start_login(app: &AppHandle, email: Option<String>) -> Result<(), String> {
     let st = app.state::<AppState>();
+    let prefs = lock(&st.core).terminal_prefs();
     let r = lock(&st.core).begin_login(email.clone());
     r?;
-    terminal::open_login(email.as_deref())
+    terminal::open_login(email.as_deref(), &prefs)
 }
 
 pub fn on_menu(app: &AppHandle, id: &str) {
@@ -228,8 +304,20 @@ pub fn on_menu(app: &AppHandle, id: &str) {
                     }
                     "ctx-remove" => confirm_remove(&app, arg).map(|_| None),
                     "ctx-terminal" => {
-                        let session = lock(&st.core).open_session(arg);
-                        session.and_then(|(p, dir, needs_login)| terminal::open_account(&p, &dir, needs_login, None)).map(|_| None)
+                        // "<id>" opens in the start folder, "<id>:<folder>" in that folder.
+                        let (acct, folder) = match arg.split_once(':') {
+                            Some((a, f)) => (a, Some(std::path::PathBuf::from(f))),
+                            None => (arg, None),
+                        };
+                        let (session, prefs) = {
+                            let mut core = lock(&st.core);
+                            (core.open_session(acct), core.terminal_prefs())
+                        };
+                        session
+                            .and_then(|(p, dir, needs_login)| {
+                                terminal::open_account(&p, &dir, needs_login, folder.as_deref(), &prefs)
+                            })
+                            .map(|_| None)
                     }
                     "ctx-folder" => use_in_folder(&app, arg),
                     "ctx-unbind" => match arg.split_once(':') {
@@ -289,7 +377,8 @@ fn use_in_folder(app: &AppHandle, id: &str) -> Result<Option<String>, String> {
         }
     }
     if needs_login {
-        terminal::open_account(&profile, &dir, true, Some(&folder))?;
+        let prefs = lock(&st.core).terminal_prefs();
+        terminal::open_account(&profile, &dir, true, Some(&folder), &prefs)?;
     }
     show_popover(app);
     let where_ = sessions::display_path(&folder.to_string_lossy());
@@ -422,7 +511,8 @@ fn spawn_watcher(app: AppHandle) {
                     }
                 } else if tick % 15 == 0 {
                     // Every 30s. Errors here are transient; retried next tick.
-                    let _ = core.sync_active(true);
+                    core.sync_all();
+                    core.refresh_login_flags();
                 }
             }
 
@@ -443,6 +533,109 @@ fn spawn_watcher(app: AppHandle) {
     });
 }
 
+/// Follows the focused terminal tab so the menu bar shows the account
+/// Claude Code would use there. Polls every 1.5s; when no terminal is in
+/// front it costs one AppKit call.
+#[cfg(target_os = "macos")]
+fn spawn_focus_watcher(app: AppHandle) {
+    std::thread::spawn(move || {
+        let mut last: Option<focus::Focus> = None;
+        let mut failures = 0u32;
+        let mut last_kind = "";
+        loop {
+            // Back off while the terminal keeps refusing (e.g. permission denied).
+            let wait = if failures >= 3 { 15_000 } else { 1500 };
+            std::thread::sleep(Duration::from_millis(wait));
+            let st = app.state::<AppState>();
+            let mut status_changed = false;
+            let (follow, profiles) = {
+                let core = lock(&st.core);
+                (core.store.data.settings.follow_terminal, core.store.data.profiles.clone())
+            };
+            let next = if !follow || profiles.is_empty() {
+                None
+            } else {
+                let seen = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    focus::current(&app, &profiles, shell::is_installed())
+                }));
+                let kind = match &seen {
+                    Ok(focus::Seen::Terminal(_)) => "terminal",
+                    Ok(focus::Seen::Ourselves) => "claude-switch",
+                    Ok(focus::Seen::Elsewhere) => "other-app",
+                    Ok(focus::Seen::Refused) => "terminal-not-answering",
+                    Ok(focus::Seen::NotAllowed) => "terminal-permission-denied",
+                    Err(_) => "error",
+                };
+                if kind != last_kind {
+                    last_kind = kind;
+                    status_changed = true;
+                }
+                let not_allowed = matches!(seen, Ok(focus::Seen::NotAllowed));
+                let was = std::mem::replace(&mut *lock(&st.focus_not_allowed), not_allowed);
+                if was != not_allowed {
+                    let _ = app.emit("state-changed", ());
+                }
+                match seen {
+                    Ok(focus::Seen::Terminal(f)) => {
+                        failures = 0;
+                        Some(f)
+                    }
+                    Ok(focus::Seen::NotAllowed) => {
+                        failures += 1;
+                        None
+                    }
+                    Ok(focus::Seen::Ourselves) => last.clone(),
+                    Ok(focus::Seen::Elsewhere) => None,
+                    Ok(focus::Seen::Refused) => {
+                        failures += 1;
+                        None
+                    }
+                    Err(_) => {
+                        failures += 1;
+                        None
+                    }
+                }
+            };
+            if next != last {
+                *lock(&st.focus) = next.clone();
+                last = next;
+                tray::refresh(&app);
+                let _ = app.emit("state-changed", ());
+                status_changed = true;
+            }
+            if status_changed {
+                write_status(&app, if follow { last_kind } else { "off" });
+            }
+        }
+    });
+}
+
+/// `~/.claude-switch/status.json`: what the menu bar shows and why, for
+/// troubleshooting (and for prompts or scripts that want the account).
+#[cfg(target_os = "macos")]
+fn write_status(app: &AppHandle, front: &str) {
+    let st = app.state::<AppState>();
+    let model = lock(&st.tray_model).clone().unwrap_or_default();
+    let focus = lock(&st.focus).clone();
+    let terminal_account = match &focus {
+        Some(focus::Focus::Account(id)) => lock(&st.core).label_of(id),
+        Some(focus::Focus::Default) => Some("(menu bar account)".into()),
+        Some(focus::Focus::Other) => Some("(custom CLAUDE_CONFIG_DIR)".into()),
+        None => None,
+    };
+    let status = serde_json::json!({
+        "front": front,
+        "terminalAccount": terminal_account,
+        "menuBarTitle": model.title,
+        "tooltip": model.tooltip,
+        "focusedTab": focus::last_tab(),
+        "updatedAt": util::now_ms(),
+    });
+    if let Ok(text) = serde_json::to_string_pretty(&status) {
+        let _ = util::atomic_write(&paths::switch_home().join("status.json"), text.as_bytes(), 0o600);
+    }
+}
+
 fn main() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, None))
@@ -451,6 +644,8 @@ fn main() {
             core: Mutex::new(Core::new()),
             popover: Mutex::new(Popover::default()),
             tray_model: Mutex::new(None),
+            focus: Mutex::new(None),
+            focus_not_allowed: Mutex::new(false),
         })
         .invoke_handler(tauri::generate_handler![
             get_state,
@@ -465,6 +660,10 @@ fn main() {
             set_launch_at_login,
             set_show_label,
             set_shell_integration,
+            set_terminal,
+            set_follow_terminal,
+            open_automation_settings,
+            choose_start_folder,
             account_menu,
             hide_window,
             quit_app,
@@ -485,6 +684,8 @@ fn main() {
             shell::refresh();
             tray::create(app.handle())?;
             spawn_watcher(app.handle().clone());
+            #[cfg(target_os = "macos")]
+            spawn_focus_watcher(app.handle().clone());
 
             // Linux has no click-to-open tray, so greet first-time users.
             #[cfg(not(target_os = "macos"))]

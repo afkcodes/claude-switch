@@ -40,6 +40,7 @@ const ui = {
   busy: null, // id being switched to
   error: null,
   hint: null,
+  stay: false, // keep the current view when a native dialog hides the popover
 };
 
 const esc = (s) =>
@@ -137,7 +138,8 @@ function statusLine(p) {
     return `<span class="warn">Sign-in expires ${when}</span> · ${esc(p.email)}`;
   }
   const folders = p.folders ? `${p.folders} folder${p.folders === 1 ? "" : "s"}` : "";
-  return esc([p.email, p.plan, folders].filter(Boolean).join(" · "));
+  const here = S.terminalAccount === p.id ? `<span class="here">this terminal</span> · ` : "";
+  return here + esc([p.email, p.plan, folders].filter(Boolean).join(" · "));
 }
 
 function accountRow(p) {
@@ -191,6 +193,22 @@ function settingsView() {
       <input type="checkbox" class="switch" data-act="toggle-autostart" ${S.launchAtLogin ? "checked" : ""} /></label>
     <label class="item tg">Show Name in ${isMac ? "Menu Bar" : "Panel"}
       <input type="checkbox" class="switch" data-act="toggle-label" ${S.settings.showLabelInTray ? "checked" : ""} /></label>
+    <label class="item tg tg2"><span class="txt"><span class="t1">Show Terminal's Account</span><span class="t2">Menu bar follows the terminal tab in front</span></span>
+      <input type="checkbox" class="switch" data-act="toggle-follow" ${S.settings.followTerminal ? "checked" : ""} /></label>
+    ${
+      S.terminalNotAllowed && S.settings.followTerminal
+        ? `<div class="item tg tg2 static"><span class="txt"><span class="t1">Not allowed for your terminal</span><span class="t2">Turn on Claude Switch under Automation</span></span>
+      <button class="pb" data-act="automation">Open Settings…</button></div>`
+        : ""
+    }
+    <div class="item tg"><span class="txt"><span class="t1">Terminal</span></span>
+      <select class="popup" data-act="terminal" aria-label="Terminal app">
+        <option value="">System Default</option>
+        ${S.terminals.map((t) => `<option value="${esc(t.id)}" ${S.settings.terminal === t.id ? "selected" : ""}>${esc(t.name)}</option>`).join("")}
+      </select></div>
+    <div class="item tg tg2"><span class="txt"><span class="t1">Start Folder</span><span class="t2">${esc(S.startFolder)}</span></span>
+      ${S.settings.startFolder ? `<button class="pb" data-act="reset-folder">Reset</button>` : ""}
+      <button class="pb" data-act="choose-folder">Choose…</button></div>
     <label class="item tg tg2"><span class="txt"><span class="t1">Folder Accounts</span><span class="t2">Marked folders use their own account</span></span>
       <input type="checkbox" class="switch" data-act="toggle-shell" ${S.shellIntegration ? "checked" : ""} /></label>
     <div class="sep"></div>
@@ -252,7 +270,7 @@ async function saveCurrent() {
 
 document.addEventListener("click", async (e) => {
   const el = e.target.closest("[data-act]");
-  if (!el || el.matches("input")) return;
+  if (!el || el.matches("input, select")) return;
   const { act, id } = el.dataset;
   switch (act) {
     case "switch":
@@ -278,6 +296,13 @@ document.addEventListener("click", async (e) => {
     case "back":
       ui.view = "main";
       return render();
+    case "choose-folder":
+      ui.stay = true;
+      return call("choose_start_folder", { reset: false });
+    case "automation":
+      return invoke("open_automation_settings");
+    case "reset-folder":
+      return call("choose_start_folder", { reset: true });
     case "quit":
       return invoke("quit_app");
   }
@@ -302,6 +327,8 @@ document.addEventListener("change", (e) => {
   if (act === "toggle-autostart") call("set_launch_at_login", { enabled: e.target.checked });
   if (act === "toggle-label") call("set_show_label", { enabled: e.target.checked });
   if (act === "toggle-shell") call("set_shell_integration", { enabled: e.target.checked });
+  if (act === "terminal") call("set_terminal", { terminal: e.target.value || null });
+  if (act === "toggle-follow") call("set_follow_terminal", { enabled: e.target.checked });
 });
 
 document.addEventListener("input", (e) => {
@@ -399,7 +426,8 @@ T.event.listen("begin-rename", (e) => {
 T.event.listen("popover-shown", () => {
   ui.error = null;
   ui.hint = null;
-  if (!ui.renaming && !ui.naming) ui.view = "main";
+  if (!ui.renaming && !ui.naming && !ui.stay) ui.view = "main";
+  ui.stay = false;
   load();
 });
 

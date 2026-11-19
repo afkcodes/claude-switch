@@ -9,6 +9,7 @@
 //! the freshest copy is written back to the account it belongs to. While an
 //! account is active, a background sync keeps its saved copy current too.
 
+use crate::focus::Focus;
 use crate::live;
 use crate::sessions;
 use crate::store::{Profile, Settings, Store};
@@ -75,6 +76,13 @@ pub struct UiState {
     pub version: &'static str,
     pub claude_found: bool,
     pub shell_integration: bool,
+    pub terminals: Vec<crate::terminal::TerminalChoice>,
+    /// Account used in the focused terminal tab, when it differs by folder or window.
+    pub terminal_account: Option<String>,
+    /// The user declined letting the app query their terminal.
+    pub terminal_not_allowed: bool,
+    /// Display form of the start folder, e.g. "~/projects" or "Home".
+    pub start_folder: String,
     pub error: Option<String>,
 }
 
@@ -84,6 +92,8 @@ pub struct TrayItem {
     pub label: String,
     pub email: String,
     pub active: bool,
+    /// Used by the focused terminal tab (and not the menu bar account).
+    pub in_terminal: bool,
 }
 
 #[derive(PartialEq, Clone, Debug, Default)]
@@ -129,6 +139,11 @@ fn cred_meta(creds: &str) -> CredMeta {
         refresh_expires_at: o.get("refreshTokenExpiresAt").and_then(Value::as_i64),
         subscription_type: str_field(o, "subscriptionType"),
     }
+}
+
+/// Access-token expiry of a stored login (0 when unknown).
+fn expires(creds: &str) -> i64 {
+    cred_meta(creds).expires_at.unwrap_or(0)
 }
 
 fn org_name(oauth: &Value) -> Option<String> {
@@ -259,13 +274,21 @@ impl Core {
             version: env!("CARGO_PKG_VERSION"),
             claude_found: crate::terminal::find_claude().is_some(),
             shell_integration: crate::shell::is_installed(),
+            terminals: crate::terminal::installed(),
+            terminal_account: None,
+            terminal_not_allowed: false,
+            start_folder: self.start_folder_display(),
             error,
         }
     }
 
-    pub fn tray_model(&self) -> TrayModel {
+    pub fn tray_model(&self, focus: Option<&Focus>) -> TrayModel {
         let live = Self::live_identity().ok().flatten();
         let active_id = live.as_ref().map(|(id, _)| id.as_str());
+        let terminal_id = match focus {
+            Some(Focus::Account(id)) if Some(id.as_str()) != active_id => Some(id.as_str()),
+            _ => None,
+        };
         let items: Vec<TrayItem> = self
             .store
             .data
@@ -276,6 +299,7 @@ impl Core {
                 label: p.label.clone(),
                 email: p.email.clone(),
                 active: active_id == Some(p.id.as_str()),
+                in_terminal: terminal_id == Some(p.id.as_str()),
             })
             .collect();
         let active = items.iter().find(|i| i.active);
@@ -288,6 +312,14 @@ impl Core {
             (Some(a), _, _) => (Some(a.label.clone()), format!("Claude Code: {} ({})", a.label, a.email)),
             (None, Some(e), _) => (None, format!("Claude Code: {e} (not saved)")),
             (None, None, _) => (None, "Claude Code: not signed in".to_string()),
+        };
+        // The focused terminal's own account takes the menu bar title.
+        let (title, tooltip) = match items.iter().find(|i| i.in_terminal) {
+            Some(t) if !self.pending_login.is_some() => (
+                Some(t.label.clone()),
+                format!("This terminal: {} ({}). {}", t.label, t.email, tooltip),
+            ),
+            _ => (title, tooltip),
         };
         TrayModel {
             items,
@@ -334,7 +366,14 @@ impl Core {
             });
         }
         self.ignored.remove(id);
-        self.store.save()
+        self.store.save()?;
+        // Ready for terminals and folders right away, signed in.
+        if let Some(p) = self.store.get(id).cloned() {
+            let _ = sessions::prepare(&p);
+            let _ = self.sync_account(id);
+            let _ = sessions::prepare(&p);
+        }
+        Ok(())
     }
 
     /// Saves the account Claude Code is signed in to right now.
@@ -392,7 +431,76 @@ impl Core {
         self.upsert(&id, &oauth, &live_creds, None)
     }
 
+    /// Keeps an account's saved login and its terminal/folder copy in step:
+    /// whichever is fresher (later expiry) is copied to the other. A session
+    /// signed in to a different account by hand is left alone.
+    pub fn sync_account(&mut self, id: &str) -> Res<()> {
+        let Some(p) = self.store.get(id).cloned() else { return Ok(()) };
+        let dir = sessions::dir(id);
+        if !dir.is_dir() {
+            return Ok(());
+        }
+        if sessions::signed_in_account(&dir).is_some_and(|a| a != p.account_uuid) {
+            return Ok(());
+        }
+        let saved = self.store.secret_get(id)?;
+        let session = sessions::read_login(&dir)?;
+        match (&saved, &session) {
+            (Some(s), Some(x)) if s == x => Ok(()),
+            (Some(s), None) => sessions::write_login(&dir, s),
+            (Some(s), Some(x)) => {
+                if expires(x) > expires(s) {
+                    self.store_login(id, x)
+                } else {
+                    sessions::write_login(&dir, s)
+                }
+            }
+            (None, Some(x)) => self.store_login(id, x),
+            (None, None) => Ok(()),
+        }
+    }
+
+    /// Saves a newer copy of an account's login and its expiry details.
+    fn store_login(&mut self, id: &str, creds: &str) -> Res<()> {
+        self.store.secret_set(id, creds)?;
+        let meta = cred_meta(creds);
+        if let Some(p) = self.store.get_mut(id) {
+            p.refresh_expires_at = meta.refresh_expires_at;
+            if meta.subscription_type.is_some() {
+                p.subscription_type = meta.subscription_type;
+            }
+        }
+        self.store.save()
+    }
+
+    /// If a terminal or folder session refreshed the active account's login,
+    /// hands the newer copy to the menu bar login too.
+    fn push_active(&mut self) -> Res<()> {
+        let Some((id, _)) = Self::live_identity()? else { return Ok(()) };
+        let (Some(saved), Some(live)) = (self.store.secret_get(&id)?, live::read_credentials()?) else {
+            return Ok(());
+        };
+        if saved != live && expires(&saved) > expires(&live) {
+            live::write_credentials(&saved)?;
+        }
+        Ok(())
+    }
+
+    /// The 30-second sync: menu bar login → saved copy, saved copies ↔
+    /// terminal/folder copies, and back to the menu bar login when a session
+    /// refreshed it. Every place then holds the newest login.
+    pub fn sync_all(&mut self) {
+        let _ = self.sync_active(true);
+        let ids: Vec<String> = self.store.data.profiles.iter().map(|p| p.id.clone()).collect();
+        for id in &ids {
+            let _ = self.sync_account(id);
+        }
+        let _ = self.push_active();
+    }
+
     pub fn switch_to(&mut self, id: &str) -> Res<()> {
+        // A terminal or folder session may hold a newer login for the target.
+        let _ = self.sync_account(id);
         let target = self.store.get(id).cloned().ok_or("That account is no longer saved")?;
         let secret = self.store.secret_get(id)?.ok_or_else(|| {
             format!("No saved login for {}. Use “Sign in again”.", target.label)
@@ -535,13 +643,66 @@ impl Core {
         self.store.get(id).map(|p| p.label.clone())
     }
 
-    /// Prepares the account's own Claude Code dir. Returns the account, the
-    /// dir and whether it still needs its one-time sign-in.
+    pub fn terminal_prefs(&self) -> crate::terminal::Prefs {
+        let s = &self.store.data.settings;
+        crate::terminal::Prefs {
+            app: s.terminal.clone(),
+            start: s.start_folder.as_ref().map(PathBuf::from),
+        }
+    }
+
+    pub fn start_folder_display(&self) -> String {
+        let start = self.terminal_prefs().start_dir();
+        if start == crate::paths::home() {
+            "Home".into()
+        } else {
+            sessions::display_path(&start.to_string_lossy())
+        }
+    }
+
+    pub fn set_follow_terminal(&mut self, follow: bool) -> Res<()> {
+        self.store.data.settings.follow_terminal = follow;
+        self.store.save()
+    }
+
+    pub fn set_terminal(&mut self, app: Option<String>) -> Res<()> {
+        self.store.data.settings.terminal = app.filter(|a| !a.is_empty());
+        self.store.save()
+    }
+
+    pub fn set_start_folder(&mut self, folder: Option<&Path>) -> Res<()> {
+        self.store.data.settings.start_folder = match folder {
+            Some(f) => Some(
+                f.canonicalize()
+                    .map_err(|e| format!("Could not open {}: {e}", f.display()))?
+                    .to_string_lossy()
+                    .to_string(),
+            ),
+            None => None,
+        };
+        self.store.save()
+    }
+
+    /// Prepares the account's own Claude Code dir, signed in with the
+    /// account's saved login. Returns the account, the dir and whether it
+    /// still needs a sign-in (only when no login was ever saved).
     pub fn open_session(&mut self, id: &str) -> Res<(Profile, PathBuf, bool)> {
         let p = self.store.get(id).cloned().ok_or("That account is no longer saved")?;
+        sessions::prepare(&p)?;
+        let _ = self.active_first_sync(id);
+        let _ = self.sync_account(id);
         let dir = sessions::prepare(&p)?;
         let needs_login = !sessions::has_login(&dir);
         Ok((p, dir, needs_login))
+    }
+
+    /// Before copying an account's login elsewhere, make sure the saved copy
+    /// has the newest token if that account is the menu bar one.
+    fn active_first_sync(&mut self, id: &str) -> Res<()> {
+        if Self::live_identity()?.is_some_and(|(active, _)| active == id) {
+            self.sync_active(false)?;
+        }
+        Ok(())
     }
 
     /// Marks a folder so Claude Code uses this account there.
@@ -575,8 +736,16 @@ impl Core {
         self.store.get(id).map(live_folders).unwrap_or_default()
     }
 
-    /// Refreshes existing session dirs (new ~/.claude entries, current config)
-    /// and forgets folders whose marker was deleted or changed.
+    /// Keeps each account's sign-in reminder for the shell hook current.
+    pub fn refresh_login_flags(&self) {
+        for p in &self.store.data.profiles {
+            sessions::refresh_login_flag(&p.id);
+        }
+    }
+
+    /// Prepares every account's session dir (so hand-written markers work
+    /// right away), rewrites the account map for the shell hook, and forgets
+    /// folders whose marker was deleted or changed.
     pub fn refresh_sessions(&mut self) {
         let mut changed = false;
         for p in &mut self.store.data.profiles {
@@ -585,12 +754,20 @@ impl Core {
                 p.folders = live;
                 changed = true;
             }
-            if sessions::dir(&p.id).is_dir() {
-                let _ = sessions::prepare(p);
-            }
+            let _ = sessions::prepare(p);
         }
         if changed {
             let _ = self.store.save();
+        } else {
+            let _ = self.store.write_account_map();
+        }
+        // Sign every session in with its account's saved login.
+        let ids: Vec<String> = self.store.data.profiles.iter().map(|p| p.id.clone()).collect();
+        for id in &ids {
+            let _ = self.sync_account(id);
+            if let Some(p) = self.store.get(id) {
+                let _ = sessions::prepare(p);
+            }
         }
     }
 }

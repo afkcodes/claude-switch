@@ -4,8 +4,93 @@
 use crate::paths;
 use crate::store::Profile;
 use crate::util::{self, sh_quote, Res};
+use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
+
+/// Which terminal app to use and where account windows start.
+#[derive(Clone, Default)]
+pub struct Prefs {
+    pub app: Option<String>,
+    pub start: Option<PathBuf>,
+}
+
+impl Prefs {
+    pub fn start_dir(&self) -> PathBuf {
+        self.start.clone().filter(|p| p.is_dir()).unwrap_or_else(paths::home)
+    }
+}
+
+#[derive(Serialize, Clone)]
+pub struct TerminalChoice {
+    pub id: String,
+    pub name: String,
+}
+
+/// Terminals that open `.command` scripts in a new window: (bundle id, name, app).
+#[cfg(target_os = "macos")]
+const KNOWN: &[(&str, &str, &str)] = &[
+    ("com.mitchellh.ghostty", "Ghostty", "Ghostty.app"),
+    ("com.googlecode.iterm2", "iTerm", "iTerm.app"),
+    ("com.apple.Terminal", "Terminal", "Terminal.app"),
+];
+
+/// Linux terminals and how each takes a command to run.
+#[cfg(not(target_os = "macos"))]
+const KNOWN: &[(&str, &str, &[&str])] = &[
+    ("ghostty", "Ghostty", &["-e"]),
+    ("gnome-terminal", "GNOME Terminal", &["--"]),
+    ("ptyxis", "Ptyxis", &["--"]),
+    ("kgx", "Console", &["-e"]),
+    ("konsole", "Konsole", &["-e"]),
+    ("xfce4-terminal", "Xfce Terminal", &["-x"]),
+    ("mate-terminal", "MATE Terminal", &["-x"]),
+    ("tilix", "Tilix", &["-e"]),
+    ("kitty", "kitty", &[]),
+    ("alacritty", "Alacritty", &["-e"]),
+    ("wezterm", "WezTerm", &["start", "--"]),
+    ("foot", "foot", &[]),
+    ("xterm", "XTerm", &["-e"]),
+];
+
+#[cfg(target_os = "macos")]
+fn app_installed(bundle: &str, file: &str) -> bool {
+    let home = paths::home();
+    let dirs = [
+        PathBuf::from("/Applications"),
+        PathBuf::from("/Applications/Utilities"),
+        PathBuf::from("/System/Applications/Utilities"),
+        home.join("Applications"),
+    ];
+    if dirs.iter().any(|d| d.join(file).is_dir()) {
+        return true;
+    }
+    Command::new("/usr/bin/mdfind")
+        .arg(format!("kMDItemCFBundleIdentifier == '{bundle}'"))
+        .output()
+        .map(|o| !o.stdout.trim_ascii().is_empty())
+        .unwrap_or(false)
+}
+
+/// Installed terminals the user can pick (looked up once per run).
+pub fn installed() -> Vec<TerminalChoice> {
+    static CACHE: OnceLock<Vec<TerminalChoice>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            KNOWN
+                .iter()
+                .filter(|(id, _, _extra)| {
+                    #[cfg(target_os = "macos")]
+                    return app_installed(id, _extra);
+                    #[cfg(not(target_os = "macos"))]
+                    return util::find_in_path(id).is_some();
+                })
+                .map(|(id, name, _)| TerminalChoice { id: id.to_string(), name: name.to_string() })
+                .collect()
+        })
+        .clone()
+}
 
 pub fn find_claude() -> Option<PathBuf> {
     let home = paths::home();
@@ -88,6 +173,8 @@ printf '\033]0;%s\007' {title}
 clear 2>/dev/null
 printf '\n  \033[1m%s\033[0m  %s\n  Every claude command in this window uses this account.\n\n' {label} {email}
 {login}cd {cwd} 2>/dev/null || cd "$HOME"
+# Lets the menu bar show this window's account (same pid after exec).
+_t=$(tty 2>/dev/null) && [ -d "$HOME/.claude-switch/tty" ] && printf '%s\t%s\n' "$$" "$CLAUDE_CONFIG_DIR" > "$HOME/.claude-switch/tty/${{_t##*/}}"
 exec "${{SHELL:-/bin/sh}}" -il
 "#,
         dir = sh_quote(&dir.to_string_lossy()),
@@ -97,16 +184,18 @@ exec "${{SHELL:-/bin/sh}}" -il
     )
 }
 
-pub fn open_login(email: Option<&str>) -> Res<()> {
-    launch("sign-in", &login_script(email))
+pub fn open_login(email: Option<&str>, prefs: &Prefs) -> Res<()> {
+    launch("sign-in", &login_script(email), prefs)
 }
 
-pub fn open_account(p: &Profile, dir: &Path, needs_login: bool, cwd: Option<&Path>) -> Res<()> {
-    launch(&format!("account-{}", p.id), &account_script(p, dir, needs_login, cwd))
+/// A window where `claude` uses `p`, starting in `cwd` or the start folder.
+pub fn open_account(p: &Profile, dir: &Path, needs_login: bool, cwd: Option<&Path>, prefs: &Prefs) -> Res<()> {
+    let cwd = cwd.map(Path::to_path_buf).unwrap_or_else(|| prefs.start_dir());
+    launch(&format!("account-{}", p.id), &account_script(p, dir, needs_login, Some(&cwd)), prefs)
 }
 
 /// Writes the script next to the app's data and opens it in a terminal.
-fn launch(name: &str, script: &str) -> Res<()> {
+fn launch(name: &str, script: &str, prefs: &Prefs) -> Res<()> {
     let dir = paths::app_dir().join("scripts");
     util::ensure_private_dir(&paths::app_dir())?;
     util::ensure_private_dir(&dir)?;
@@ -116,7 +205,12 @@ fn launch(name: &str, script: &str) -> Res<()> {
     {
         let path = dir.join(format!("{name}.command"));
         util::atomic_write(&path, script.as_bytes(), 0o700)?;
-        let ok = Command::new("/usr/bin/open")
+        let mut cmd = Command::new("/usr/bin/open");
+        // A chosen app opens the script; otherwise the system default does.
+        if let Some(app) = prefs.app.as_deref().filter(|a| KNOWN.iter().any(|(id, _, _)| *id == *a)) {
+            cmd.args(["-b", app]);
+        }
+        let ok = cmd
             .arg(&path)
             .status()
             .map(|s| s.success())
@@ -141,23 +235,16 @@ fn launch(name: &str, script: &str) -> Res<()> {
                 candidates.push((t, vec!["-e".into(), p.clone()]));
             }
         }
-        let known: &[(&str, &[&str])] = &[
-            ("x-terminal-emulator", &["-e"]),
-            ("gnome-terminal", &["--"]),
-            ("ptyxis", &["--"]),
-            ("kgx", &["-e"]),
-            ("konsole", &["-e"]),
-            ("xfce4-terminal", &["-x"]),
-            ("mate-terminal", &["-x"]),
-            ("tilix", &["-e"]),
-            ("kitty", &[]),
-            ("alacritty", &["-e"]),
-            ("wezterm", &["start", "--"]),
-            ("ghostty", &["-e"]),
-            ("foot", &[]),
-            ("xterm", &["-e"]),
-        ];
-        for (bin, pre) in known {
+        // The chosen terminal first, then the system default, then the rest.
+        let mut order: Vec<(&str, &[&str])> = Vec::new();
+        if let Some(app) = prefs.app.as_deref() {
+            if let Some((id, _, args)) = KNOWN.iter().find(|(id, _, _)| *id == app) {
+                order.push((*id, *args));
+            }
+        }
+        order.push(("x-terminal-emulator", &["-e"]));
+        order.extend(KNOWN.iter().map(|(id, _, args)| (*id, *args)));
+        for (bin, pre) in order {
             let mut args: Vec<String> = pre.iter().map(|s| s.to_string()).collect();
             args.push(p.clone());
             candidates.push((bin.to_string(), args));

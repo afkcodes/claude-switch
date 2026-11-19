@@ -47,6 +47,16 @@ pub struct Profile {
 pub struct Settings {
     #[serde(default = "yes")]
     pub show_label_in_tray: bool,
+    /// Terminal app for windows the app opens: a macOS bundle id or a Linux
+    /// binary name. None uses the system default.
+    #[serde(default)]
+    pub terminal: Option<String>,
+    /// Folder new account terminals start in. None means the home folder.
+    #[serde(default)]
+    pub start_folder: Option<String>,
+    /// Show the account of the focused terminal tab in the menu bar.
+    #[serde(default = "yes")]
+    pub follow_terminal: bool,
 }
 
 fn yes() -> bool {
@@ -55,7 +65,12 @@ fn yes() -> bool {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { show_label_in_tray: true }
+        Self {
+            show_label_in_tray: true,
+            terminal: None,
+            start_folder: None,
+            follow_terminal: true,
+        }
     }
 }
 
@@ -104,7 +119,29 @@ impl Store {
         util::ensure_private_dir(&paths::app_dir())?;
         let mut data = serde_json::to_vec_pretty(&self.data).map_err(|e| e.to_string())?;
         data.push(b'\n');
-        util::atomic_write(&data_file(), &data, 0o600)
+        util::atomic_write(&data_file(), &data, 0o600)?;
+        self.write_account_map()
+    }
+
+    /// `~/.claude-switch/accounts`: id, name and email (lowercased for
+    /// matching) and the display name, tab-separated, for the shell hook.
+    pub fn write_account_map(&self) -> Res<()> {
+        let clean = |s: &str| {
+            let s = s.replace(['\t', '\n', '\r'], " ");
+            if s.trim().is_empty() { "-".to_string() } else { s }
+        };
+        let mut out = String::from("# Written by Claude Switch for its shell hook: id, name, email, label\n");
+        for p in &self.data.profiles {
+            out.push_str(&format!(
+                "{}\t{}\t{}\t{}\n",
+                p.id,
+                clean(&p.label).to_lowercase(),
+                clean(&p.email).to_lowercase(),
+                clean(&p.label)
+            ));
+        }
+        util::ensure_private_dir(&paths::switch_home())?;
+        util::atomic_write(&paths::switch_home().join("accounts"), out.as_bytes(), 0o600)
     }
 
     pub fn get(&self, id: &str) -> Option<&Profile> {

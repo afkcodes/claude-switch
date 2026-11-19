@@ -12,7 +12,8 @@ Requires [Claude Code](https://docs.claude.com/en/docs/claude-code) signed in wi
 - **Add accounts without logging out.** "Add account…" opens a terminal running `claude auth login`. When you finish, the new account is saved automatically.
 - **Tokens stay fresh.** Claude Code rotates its refresh tokens. Claude Switch copies the newest token back to the account it belongs to before every switch, and every 30 seconds while that account is active.
 - **Two accounts at once.** Right-click an account and choose **Open Terminal with This Account**. Every `claude` in that window uses it, while everything else stays on the menu bar choice.
-- **Accounts by folder.** **Use in Folder…** marks a project folder. With Folder Accounts on (zsh and bash), `claude` in that folder and below uses that account automatically.
+- **Accounts by folder.** Put a `.claude-account` file with an account's name in any folder (or use **Use in Folder…**). With Folder Accounts on (zsh and bash), `claude` in that folder and every folder below it uses that account automatically.
+- **Menu bar follows your terminal.** When a terminal is in front, the menu bar shows the account Claude Code would use in that tab (folder or window), and goes back to the menu bar account when you leave the terminal.
 - **Notices outside changes.** If you run `/login` inside Claude Code, the app sees the new account and offers to save it.
 - **Looks like part of macOS.** The popover follows the Wi-Fi and Bluetooth menus: system colors, your accent color, light and dark mode, native right-click menus and alerts, and no Dock icon. Right-click the menu bar icon for a plain menu. On Linux the whole switcher lives in the tray menu, with a small window for renaming and settings.
 
@@ -60,9 +61,19 @@ Claude Code keeps a separate login for each config directory named by `CLAUDE_CO
 
 - Every entry of `~/.claude` (settings, `CLAUDE.md`, agents, skills, plugins, history) is a symlink back to the original, so your setup stays shared.
 - The login and `.claude.json` are the session's own. `.claude.json` is refreshed from `~/.claude.json` (MCP servers, project settings) whenever the app prepares the directory, keeping projects first trusted inside the session.
-- The first time, the account signs in once there (`claude auth login`), creating its own token. The menu bar login and the session never share a refresh token, so neither can invalidate the other.
+- It is signed in with the account's saved login, so a folder or window needs no second sign-in. Claude Code refreshes logins from time to time; the app copies the newest one between the saved copy, the session and (if that account is active) the menu bar login every 30 seconds and before each switch, so no copy goes stale. If you use the same account in the menu bar and a folder at the same moment, a refresh can still occasionally make one of them ask you to sign in again.
+- A session you signed in to a different account by hand is left alone.
 
-**Use in Folder…** writes a `.claude-account` file holding the account id. With Folder Accounts on, `~/.claude-switch/hook.sh` is sourced from `~/.zshrc` / `~/.bashrc` (a marked block that Settings removes again). Before each prompt it looks for the nearest `.claude-account` above the current directory and exports `CLAUDE_CONFIG_DIR`. It never overrides a `CLAUDE_CONFIG_DIR` you set yourself.
+With Folder Accounts on, `~/.claude-switch/hook.sh` is sourced from `~/.zshrc` / `~/.bashrc` (a marked block that Settings removes again). Before each prompt it looks for the nearest `.claude-account` in the current folder or any parent and exports `CLAUDE_CONFIG_DIR` for that account. It prints one line when the account changes, warns about names it doesn't know, and never overrides a `CLAUDE_CONFIG_DIR` you set yourself.
+
+A `.claude-account` file holds an account's **name, email or id** on its first non-comment line, in any letter case. The app keeps `~/.claude-switch/accounts` (names and emails) current for the hook. A marker in a parent folder covers everything below it, and a nearer one wins:
+
+```bash
+echo work > ~/code/acme/.claude-account                   # all of ~/code/acme uses "Work"
+echo me@gmail.com > ~/code/acme/oss/.claude-account      # except this subtree
+```
+
+**Use in Folder…** writes the same file for you (with the account id, so renaming the account doesn't break it) and lists the folder under the account's **Folders** menu.
 
 Removing an account deletes its session directory (symlinks are removed, never followed), its session login and the `.claude-account` files it wrote.
 
@@ -106,23 +117,37 @@ xattr -dr com.apple.quarantine "/Applications/Claude Switch.app"
 2. Click **Add account…**. A terminal opens with `claude auth login`. Sign in with your other account in the browser. The app saves it and asks you to name it.
 3. Click any account to switch. Shortcuts: `⌘1`–`⌘9` (`Ctrl+1`–`Ctrl+9` on Linux).
 4. Right-click an account to:
-   - **Open Terminal with This Account**: a window where every `claude` uses it, alongside your other terminals.
-   - **Use in Folder…**: pick a project folder. New terminal tabs in that folder use this account. The first time, it asks to turn on Folder Accounts and signs the account in once.
+   - **Open Terminal with This Account**: a window in your chosen terminal, starting in your Start Folder (or one of the account's folders), where every `claude` uses it, alongside your other terminals.
+   - **Use in Folder…**: pick a project folder. New terminal tabs in that folder, and every folder below it, use this account. The first time, it asks to turn on Folder Accounts. You can also write the `.claude-account` file yourself (see above).
    - **Folders**: stop using it in a folder.
    - **Rename…**, **Sign In Again…** (if its saved login expired), **Remove…**
 
 **After switching, restart any Claude Code sessions you have open.** A running session can keep using the account it started with.
 
-**Settings…** has **Launch at Login**, **Show Name in Menu Bar** (Panel on Linux) and **Folder Accounts**.
+**Settings…** has:
+
+- **Launch at Login**
+- **Show Name in Menu Bar** (Panel on Linux)
+- **Show Terminal's Account**: the menu bar shows the account of the terminal tab in front (macOS: Ghostty, iTerm, Terminal). macOS asks once to let Claude Switch query the terminal.
+- **Terminal**: the app for windows Claude Switch opens: Ghostty, iTerm or Terminal on macOS (whichever are installed), or your installed terminals on Linux. **System Default** uses whatever opens `.command` files.
+- **Start Folder**: where **Open Terminal with This Account** starts. When an account has folders, that item becomes a submenu so you can open straight into one of them.
+- **Folder Accounts**
 
 ## Limitations
 
 - The menu bar switch manages the default Claude Code install (`~/.claude`). If you export your own `CLAUDE_CONFIG_DIR`, the app leaves it alone.
 - Folder Accounts supports zsh and bash, not fish.
+- Showing the terminal's account works with Ghostty, iTerm and Terminal on macOS. For a shell sitting at its prompt it relies on the Folder Accounts hook or on windows opened by the app; an account you `export CLAUDE_CONFIG_DIR=…` by hand is only seen once a program runs.
 - It switches Claude Code only, not the Claude desktop app.
 - It is built for Claude subscription logins (Pro, Max, Team, Enterprise). Console API-key logins are untested.
 - Saved logins that sit unused eventually expire, like any refresh token. When one gets close, the app shows the time left. Using the account in Claude Code for a moment renews it. If it has already expired, use **Sign In Again…**.
 - Developed and tested on macOS. The Linux build has not been run yet.
+
+## Troubleshooting
+
+- **Menu bar doesn't follow the terminal:** the app needs permission to query your terminal. Allow it when macOS asks, or turn on your terminal under **Claude Switch** in System Settings → Privacy & Security → Automation (Settings… links there). Tabs opened before Folder Accounts was turned on need to be reopened.
+- **What does the app see?** `~/.claude-switch/status.json` shows the app in front, the focused tab, which account it uses and the menu bar title.
+- **Which account is this folder using?** Run `claude auth status` there.
 
 ## Development
 
@@ -143,7 +168,8 @@ src-tauri/src/
   switcher.rs        switching logic and token sync
   live.rs            Claude Code's live login and ~/.claude.json
   store.rs           saved accounts and their logins
-  sessions.rs        per-account config dirs and .claude-account folder markers
+  sessions.rs        per-account config dirs, their logins and .claude-account markers
+  focus.rs           which account the focused terminal tab uses (macOS)
   shell.rs           zsh/bash hook for folder accounts
   keychain.rs        macOS Keychain via /usr/bin/security
   tray.rs            status bar icon and menu

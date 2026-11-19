@@ -13,8 +13,9 @@ pub const TRAY_ID: &str = "main";
 
 fn model(app: &AppHandle) -> TrayModel {
     let st = app.state::<AppState>();
+    let focus = lock(&st.focus).clone();
     let core = lock(&st.core);
-    core.tray_model()
+    core.tray_model(focus.as_ref())
 }
 
 fn build_menu(app: &AppHandle, m: &TrayModel) -> tauri::Result<Menu<Wry>> {
@@ -35,7 +36,11 @@ fn build_menu(app: &AppHandle, m: &TrayModel) -> tauri::Result<Menu<Wry>> {
         menu.append(&MenuItem::with_id(app, "noop", "No saved accounts", false, none)?)?;
     }
     for item in &m.items {
-        let text = format!("{}  ·  {}", item.label, item.email);
+        let text = if item.in_terminal {
+            format!("{}  ·  {}  —  this terminal", item.label, item.email)
+        } else {
+            format!("{}  ·  {}", item.label, item.email)
+        };
         menu.append(&CheckMenuItem::with_id(
             app,
             format!("acct:{}", item.id),

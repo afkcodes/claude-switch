@@ -5,5 +5,9 @@
   <!-- Menu bar only: no Dock icon, no app switcher entry. -->
   <key>LSUIElement</key>
   <true/>
+  <!-- Asked once: lets the app see which terminal tab is focused, to show
+       the Claude account that tab uses. -->
+  <key>NSAppleEventsUsageDescription</key>
+  <string>Claude Switch checks which terminal tab is in front so the menu bar can show the Claude account that tab uses.</string>
 </dict>
 </plist>

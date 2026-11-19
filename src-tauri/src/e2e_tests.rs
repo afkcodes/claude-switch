@@ -182,30 +182,39 @@ fn sessions_and_folders(home: &Path, id_a: &str) {
     let main = home.join(".claude");
     fs::create_dir_all(main.join("skills")).unwrap();
     fs::write(main.join("settings.json"), "{\"theme\":\"dark\"}").unwrap();
-    fs::write(main.join(".credentials.json"), "main-login").unwrap();
     let mut core = Core::new();
 
-    // The account's own dir mirrors ~/.claude but keeps login and config private.
+    // The account's own dir mirrors ~/.claude, keeps its config private, and
+    // is signed in with the account's saved (menu bar) login: no second sign-in.
     let (_, dir, needs_login) = core.open_session(id_a).unwrap();
-    assert!(needs_login, "a new session dir signs in once");
+    assert!(!needs_login, "reuses the saved login");
     assert_eq!(dir, home.join(".claude-switch/sessions").join(id_a));
     assert!(is_link_to(&dir.join("settings.json"), &main.join("settings.json")));
     assert!(is_link_to(&dir.join("skills"), &main.join("skills")));
-    assert!(!dir.join(".credentials.json").exists(), "the main login is never shared");
+    assert!(!is_link_to(&dir.join(".credentials.json"), &main.join(".credentials.json")));
+    let saved = core.store.secret_get(id_a).unwrap().unwrap();
+    assert_eq!(sessions::read_login(&dir).unwrap().as_deref(), Some(saved.as_str()));
     let cfg = read_json(&dir.join(".claude.json"));
     assert_eq!(cfg["numStartups"], 3, "main config is mirrored");
-    assert!(cfg.get("oauthAccount").is_none(), "no identity before its own sign-in");
+    assert_eq!(cfg["oauthAccount"]["emailAddress"], "a@work.com");
 
-    // After its own sign-in, the dir carries the account's identity.
-    #[cfg(target_os = "macos")]
-    crate::keychain::write(
-        &crate::keychain::svc(&sessions::keychain_service(&dir)),
-        &crate::util::username(),
-        &creds("sess", 7000),
-    )
-    .unwrap();
-    #[cfg(not(target_os = "macos"))]
-    fs::write(dir.join(".credentials.json"), creds("sess", 7000)).unwrap();
+    // Claude Code refreshes the login inside the folder session: the newer
+    // token reaches the saved copy and (A is the menu bar account) the menu
+    // bar login, so neither copy goes stale.
+    sessions::write_login(&dir, &creds("sess", 9000)).unwrap();
+    core.sync_all();
+    assert_eq!(core.store.secret_get(id_a).unwrap().unwrap(), creds("sess", 9000));
+    assert_eq!(live::read_credentials().unwrap().unwrap(), creds("sess", 9000));
+
+    // The other way round: the menu bar login refreshes, and after the
+    // debounce tick the folder session gets it.
+    live::write_credentials(&creds("main", 9500)).unwrap();
+    core.sync_all();
+    assert_eq!(sessions::read_login(&dir).unwrap().unwrap(), creds("sess", 9000), "debounced");
+    core.sync_all();
+    assert_eq!(core.store.secret_get(id_a).unwrap().unwrap(), creds("main", 9500));
+    assert_eq!(sessions::read_login(&dir).unwrap().unwrap(), creds("main", 9500));
+
     // A project trusted only inside the session survives a refresh.
     let mut own = read_json(&dir.join(".claude.json"));
     own["projects"]["/only-in-session"] = json!({"hasTrustDialogAccepted": true});
@@ -254,11 +263,69 @@ fn sessions_and_folders(home: &Path, id_a: &str) {
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines, vec![dir.to_str().unwrap(), "[]", "/mine"], "{sh}: {text}{}", String::from_utf8_lossy(&out.stderr));
     }
+    // Hand-written markers: a name (any case) in a parent folder covers every
+    // folder below it; a nearer marker (here an email) wins; unknown names warn.
+    let other = core.store.data.profiles.iter().find(|p| p.id != id_a).unwrap().clone();
+    let other_dir = home.join(".claude-switch/sessions").join(&other.id);
+    assert!(other_dir.is_dir(), "every saved account has a session dir ready");
+    let tree = home.join("code/team").canonicalize().unwrap_or_else(|_| {
+        fs::create_dir_all(home.join("code/team")).unwrap();
+        home.join("code/team").canonicalize().unwrap()
+    });
+    fs::create_dir_all(tree.join("a/b/c")).unwrap();
+    fs::create_dir_all(tree.join("side/x")).unwrap();
+    fs::create_dir_all(home.join("code/typo/x")).unwrap();
+    fs::write(tree.join(sessions::MARKER), "# my team repos\n  WORK  \n").unwrap();
+    fs::write(tree.join("side").join(sessions::MARKER), format!("{}\n", other.email.to_uppercase())).unwrap();
+    fs::write(home.join("code/typo").join(sessions::MARKER), "nobody\n").unwrap();
+    let script = format!(
+        ". '{hook}'; \
+         cd '{tree}/a/b/c'; _claude_switch_hook; printf '%s\\n' \"${{CLAUDE_CONFIG_DIR-}}\"; \
+         cd '{tree}/side/x'; _claude_switch_hook; printf '%s\\n' \"${{CLAUDE_CONFIG_DIR-}}\"; \
+         cd '{tree}'; _claude_switch_hook; printf '%s\\n' \"${{CLAUDE_CONFIG_DIR-}}\"; \
+         cd '{home}'; _claude_switch_hook; printf '[%s]\\n' \"${{CLAUDE_CONFIG_DIR-}}\"; \
+         cd '{home}/code/typo/x'; _claude_switch_hook; _claude_switch_hook; printf '[%s]\\n' \"${{CLAUDE_CONFIG_DIR-}}\"",
+        hook = shell::hook_file().display(),
+        tree = tree.display(),
+        home = home.display(),
+    );
+    for sh in ["zsh", "bash"] {
+        if crate::util::find_in_path(sh).is_none() {
+            continue;
+        }
+        let out = Command::new(sh)
+            .env("HOME", home)
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(
+            lines,
+            vec![dir.to_str().unwrap(), other_dir.to_str().unwrap(), dir.to_str().unwrap(), "[]", "[]"],
+            "{sh}: {stdout}{stderr}"
+        );
+        assert!(stderr.contains("Claude Code uses Work here"), "{sh}: {stderr}");
+        assert_eq!(stderr.matches("no account named \"nobody\"").count(), 1, "{sh} warns once: {stderr}");
+    }
+    let map = fs::read_to_string(home.join(".claude-switch/accounts")).unwrap();
+    assert!(map.contains(&format!("{id_a}\twork\ta@work.com\tWork")), "{map}");
+
     shell::uninstall().unwrap();
     assert!(!shell::is_installed());
     assert_eq!(fs::read_to_string(home.join(".zshrc")).unwrap(), "export FOO=1\n");
     assert_eq!(fs::read_to_string(home.join(".bashrc")).unwrap(), "alias ll='ls -l'\n");
     assert!(!shell::hook_file().exists());
+
+    // A session signed in to a different account by hand is left alone.
+    let mut own = read_json(&dir.join(".claude.json"));
+    own["oauthAccount"] = json!({"accountUuid": "someone-else", "emailAddress": "x@y.z"});
+    fs::write(dir.join(".claude.json"), own.to_string()).unwrap();
+    sessions::write_login(&dir, &creds("other-account", 99_000)).unwrap();
+    core.sync_all();
+    assert_eq!(core.store.secret_get(id_a).unwrap().unwrap(), creds("main", 9500));
 
     // Unmark, mark again, then removing the account cleans up everything it
     // created, and nothing in the real ~/.claude.
@@ -272,5 +339,4 @@ fn sessions_and_folders(home: &Path, id_a: &str) {
     assert!(!crate::keychain::exists(&crate::keychain::svc(&sessions::keychain_service(&dir))));
     assert_eq!(fs::read_to_string(main.join("settings.json")).unwrap(), "{\"theme\":\"dark\"}");
     assert!(main.join("skills").is_dir());
-    assert_eq!(fs::read_to_string(main.join(".credentials.json")).unwrap(), "main-login");
 }

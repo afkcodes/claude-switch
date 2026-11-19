@@ -1,5 +1,7 @@
 //! Optional shell integration (zsh, bash): in a folder marked with
-//! `.claude-account`, export CLAUDE_CONFIG_DIR so `claude` uses that account.
+//! `.claude-account` (or any folder below it), export CLAUDE_CONFIG_DIR so
+//! `claude` uses that account. The marker names the account by name, email or
+//! id, looked up in `~/.claude-switch/accounts`, which the app keeps current.
 //!
 //! The hook is plain shell (no process per prompt beyond a few `test`s) and
 //! never overrides a CLAUDE_CONFIG_DIR the user set, including the one an
@@ -21,16 +23,19 @@ pub const HOOK: &str = r#"# Claude Switch shell integration for zsh and bash.
 # Written by the Claude Switch app; local edits are overwritten.
 #
 # In a folder that has (or sits below) a .claude-account file, exports
-# CLAUDE_CONFIG_DIR so `claude` uses that account. Leaves alone any
-# CLAUDE_CONFIG_DIR you set yourself.
+# CLAUDE_CONFIG_DIR so `claude` uses that account. The file holds an account
+# name, email or id (first non-comment line). The nearest file wins. Leaves
+# alone any CLAUDE_CONFIG_DIR you set yourself.
 _claude_switch_hook() {
   _cs_dir=$PWD
-  _cs_id=
+  _cs_val=
   while :; do
     if [ -r "$_cs_dir/.claude-account" ]; then
       while IFS= read -r _cs_line || [ -n "$_cs_line" ]; do
+        _cs_line=${_cs_line#"${_cs_line%%[![:space:]]*}"}
+        _cs_line=${_cs_line%"${_cs_line##*[![:space:]]}"}
         case $_cs_line in '' | '#'*) continue ;; esac
-        _cs_id=$_cs_line
+        _cs_val=$_cs_line
         break
       done < "$_cs_dir/.claude-account"
       break
@@ -39,22 +44,58 @@ _claude_switch_hook() {
     _cs_dir=${_cs_dir%/*}
     [ -z "$_cs_dir" ] && _cs_dir=/
   done
-  case $_cs_id in *[!0-9a-f]*) _cs_id= ;; esac
-  [ ${#_cs_id} -eq 12 ] || _cs_id=
-  _cs_target=
-  if [ -n "$_cs_id" ] && [ -d "$HOME/.claude-switch/sessions/$_cs_id" ]; then
-    _cs_target=$HOME/.claude-switch/sessions/$_cs_id
+
+  # Resolve the name to an account (cached until the marker or value changes).
+  _cs_key="$_cs_dir|$_cs_val"
+  if [ -z "$_cs_val" ]; then
+    _CLAUDE_SWITCH_KEY= _CLAUDE_SWITCH_HIT= _CLAUDE_SWITCH_NAME=
+  elif [ "$_cs_key" != "${_CLAUDE_SWITCH_KEY-}" ]; then
+    _CLAUDE_SWITCH_KEY=$_cs_key
+    _CLAUDE_SWITCH_HIT=
+    _CLAUDE_SWITCH_NAME=
+    _cs_want=$(printf '%s' "$_cs_val" | tr '[:upper:]' '[:lower:]')
+    if [ -r "$HOME/.claude-switch/accounts" ]; then
+      while IFS=$'\t' read -r _cs_id _cs_label _cs_email _cs_name; do
+        if [ "$_cs_want" = "$_cs_id" ] || [ "$_cs_want" = "$_cs_label" ] || [ "$_cs_want" = "$_cs_email" ]; then
+          _CLAUDE_SWITCH_HIT=$HOME/.claude-switch/sessions/$_cs_id
+          _CLAUDE_SWITCH_NAME=$_cs_name
+          break
+        fi
+      done < "$HOME/.claude-switch/accounts"
+    fi
+    if [ -z "$_CLAUDE_SWITCH_HIT" ] || [ ! -d "$_CLAUDE_SWITCH_HIT" ]; then
+      _CLAUDE_SWITCH_HIT=
+      printf 'claude-switch: no account named "%s" (from %s/.claude-account)\n' "$_cs_val" "${_cs_dir%/}" >&2
+    fi
   fi
+  _cs_target=$_CLAUDE_SWITCH_HIT
+
   if [ -n "$_cs_target" ]; then
     if [ -z "${CLAUDE_CONFIG_DIR-}" ] || [ "${CLAUDE_CONFIG_DIR-}" = "${_CLAUDE_SWITCH_DIR-}" ]; then
+      if [ "${CLAUDE_CONFIG_DIR-}" != "$_cs_target" ]; then
+        printf 'claude-switch: Claude Code uses %s here' "$_CLAUDE_SWITCH_NAME" >&2
+        [ -e "$_cs_target/.needs-login" ] && printf ' (sign in with this account when claude asks)' >&2
+        printf '\n' >&2
+      fi
       export CLAUDE_CONFIG_DIR="$_cs_target"
       _CLAUDE_SWITCH_DIR=$_cs_target
     fi
   elif [ -n "${_CLAUDE_SWITCH_DIR-}" ] && [ "${CLAUDE_CONFIG_DIR-}" = "$_CLAUDE_SWITCH_DIR" ]; then
     unset CLAUDE_CONFIG_DIR _CLAUDE_SWITCH_DIR
   fi
-  unset _cs_dir _cs_id _cs_line _cs_target
+
+  # Tell the menu bar app which account this tab uses (it cannot read a
+  # login shell's environment). Written only when it changes.
+  if [ -n "${_CLAUDE_SWITCH_TTY-}" ] && [ "${_CLAUDE_SWITCH_SEEN-x}" != "${CLAUDE_CONFIG_DIR-}" ] \
+    && [ -d "$HOME/.claude-switch/tty" ]; then
+    printf '%s\t%s\n' "$$" "${CLAUDE_CONFIG_DIR-}" > "$HOME/.claude-switch/tty/$_CLAUDE_SWITCH_TTY" 2>/dev/null
+    _CLAUDE_SWITCH_SEEN=${CLAUDE_CONFIG_DIR-}
+  fi
+  unset _cs_dir _cs_val _cs_line _cs_key _cs_want _cs_id _cs_label _cs_email _cs_name _cs_target
 }
+_CLAUDE_SWITCH_TTY=${TTY-}
+[ -n "$_CLAUDE_SWITCH_TTY" ] || _CLAUDE_SWITCH_TTY=$(tty 2>/dev/null) || _CLAUDE_SWITCH_TTY=
+_CLAUDE_SWITCH_TTY=${_CLAUDE_SWITCH_TTY##*/}
 if [ -n "${ZSH_VERSION-}" ]; then
   autoload -Uz add-zsh-hook
   add-zsh-hook precmd _claude_switch_hook

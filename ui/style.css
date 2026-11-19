@@ -217,6 +217,10 @@ svg {
   line-height: 14px;
   color: var(--label2);
 }
+.t2 .here {
+  color: var(--accent);
+  font-weight: 500;
+}
 .t2 .warn {
   color: var(--orange);
 }
@@ -302,6 +306,14 @@ svg {
 }
 .tg {
   height: 30px;
+}
+.popup {
+  margin-left: auto;
+  font: 12px var(--font);
+  max-width: 150px;
+}
+.tg .pb + .pb {
+  margin-left: -2px;
 }
 .tg2 {
   height: auto;
